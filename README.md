@@ -1,111 +1,633 @@
-# Fashion Image Recommendation Demo
+# Fashion Image Recommendation Engine
 
-Content-based image recommendation using a trained ResNet18 model and precomputed embeddings on Fashion-MNIST.
+Content-based image recommendation on **Fashion-MNIST** using a **ResNet18** (transfer learning), precomputed **512-dimensional embeddings**, and **cosine similarity**. Includes a Jupyter notebook for training/evaluation and a Streamlit app for upload-and-recommend.
 
-**Full learning guide:** [Image Recommendation Guide.md](Image%20Recommendation%20Guide.md)
+> **Companion guide:** [Image Recommendation Guide.md](Image%20Recommendation%20Guide.md) is a beginner-friendly walkthrough of the same ideas. This README is the **viva / exam preparation document**: what was built, what was changed to improve it, why each change helps, and how to defend it.
 
-## What this project does
+---
 
-1. **Train** ResNet18 on 60k Fashion-MNIST images (transfer learning, two phases).
-2. **Extract** 512-dim embeddings → `features/features.npy` + `features/labels.npy`.
-3. **Recommend** via cosine similarity (notebook + Streamlit app).
-4. **Upload** an image in the app → top-5 visually similar items from the 60k catalog.
+## Table of contents
 
-Current model: **~92.8%** test accuracy. Catalog: **60,000** training images.
+1. [Project in one minute](#1-project-in-one-minute)
+2. [Results: before vs after](#2-results-before-vs-after)
+3. [What went wrong originally (diagnosis)](#3-what-went-wrong-originally-diagnosis)
+4. [Every change we made and why it improved accuracy](#4-every-change-we-made-and-why-it-improved-accuracy)
+5. [System architecture](#5-system-architecture)
+6. [The dataset](#6-the-dataset)
+7. [The model: ResNet18 and transfer learning](#7-the-model-resnet18-and-transfer-learning)
+8. [Preprocessing (and why train/inference must match)](#8-preprocessing-and-why-traininference-must-match)
+9. [Training procedure in detail](#9-training-procedure-in-detail)
+10. [Embeddings, L2 normalization, cosine similarity](#10-embeddings-l2-normalization-cosine-similarity)
+11. [How a recommendation is produced (app workflow)](#11-how-a-recommendation-is-produced-app-workflow)
+12. [Evaluation: what the numbers mean and do not mean](#12-evaluation-what-the-numbers-mean-and-do-not-mean)
+13. [Design decisions we reversed (boost, sample_images)](#13-design-decisions-we-reversed-boost-sample_images)
+14. [Limitations and honest caveats](#14-limitations-and-honest-caveats)
+15. [Viva questions and model answers](#15-viva-questions-and-model-answers)
+16. [Setup and how to run](#16-setup-and-how-to-run)
+17. [Repository layout and git/LFS notes](#17-repository-layout-and-gitlfs-notes)
+18. [Glossary](#18-glossary)
 
-## Prerequisites
+---
 
-- Python 3.8+
-- **In this repo (git):**
-  - `models/fashion_model.pth` — trained model
-  - `features/features.npy`, `features/labels.npy` — 60k catalog embeddings (the “search index”)
-  - `data/test_upload/` — 10 small PNGs to try uploads in the UI
-- **On your machine (not in git):**
-  - `data/FashionMNIST/` — full dataset (**required** for the app to show recommendation images)
+## 1. Project in one minute
 
-## Data: what you need locally (and why)
+| Item | Value |
+|------|-------|
+| Task | Given a clothing image, return the 5 most visually similar items from a 60,000-image catalog |
+| Dataset | Fashion-MNIST (28x28 grayscale, 10 classes) |
+| Backbone | ResNet18 pretrained on ImageNet |
+| Training | Two phases: train the classifier head, then fine-tune `layer4` + head |
+| Embedding | 512-d vector from the layer before the classifier, L2-normalized |
+| Search | Cosine similarity against `features/features.npy` (60,000 x 512) |
+| Classification accuracy | **92.81%** on the 10,000-image test set |
+| Recommendation hit@5 | **93.04%** of top-5 results share the query's class (1,000 sampled queries) |
+| UI | Streamlit (`app.py`) |
 
-The app finds closest matches using **`features.npy`** (in git), but it **displays** those matches by loading the matching **training** image from Fashion-MNIST on disk.
+**Core idea:** the classifier is only a *means*. We train a network to separate 10 clothing types, which forces its internal representation to encode shape and texture. We then discard the classification layer and use that representation as a "visual fingerprint" for similarity search.
+
+---
+
+## 2. Results: before vs after
+
+| Aspect | Before | After |
+|--------|--------|-------|
+| Test accuracy | **81.25%** | **92.81%** (+11.56 points) |
+| Training images used | 8,000 (subset) | **60,000** (full train set) |
+| Catalog size (embeddings) | 8,000 | **60,000** |
+| Epochs | 2 | **8 (head) + 4 (fine-tune) = 12** |
+| Trainable parts | Final layer only | Final layer, then `layer4` + final layer |
+| Data augmentation | None | Random horizontal flip + rotation (10 degrees) |
+| Normalization | `Normalize(0.5, 0.5)` in notebook, ImageNet stats in app (**mismatch**) | ImageNet mean/std **everywhere** |
+| Embeddings | Raw | **L2-normalized** |
+| Recommendation quality | Poor (about 1 of 5 matching, reported at the start) | **93.04%** hit@5 |
+| Training time (CPU) | Minutes | About 7.5 hours |
+
+Why the accuracy rose: see [Section 4](#4-every-change-we-made-and-why-it-improved-accuracy).
+
+---
+
+## 3. What went wrong originally (diagnosis)
+
+Four independent problems stacked on top of each other:
+
+1. **Preprocessing mismatch (the most damaging bug for recommendations).**
+   The notebook trained and built the catalog with `Normalize((0.5,), (0.5,))`, but `utils/preprocessing.py` (used by the app) normalized with ImageNet mean/std. An uploaded image therefore landed in a *different numerical space* from the catalog embeddings, so cosine similarity compared incompatible vectors.
+
+2. **Tiny training set.** Only the first 8,000 of 60,000 training images were used (`Subset(train_dataset, range(8000))`) "for CPU speed". The model saw 13% of the available data.
+
+3. **Weak optimization.** Only 2 epochs, and the entire backbone was frozen, so only the last linear layer learned. ImageNet features (natural photos) are not tuned to 28x28 grayscale clothing.
+
+4. **Small catalog.** Only 8,000 items could be recommended, so even a perfect matcher had fewer good neighbors to choose from.
+
+A fifth issue was *conceptual*: recommendations were weak partly because embeddings were never normalized, so vector length could distort similarity.
+
+---
+
+## 4. Every change we made and why it improved accuracy
+
+Each change below lists: **what**, **where in code**, **why it helps**, and **what to say in a viva**.
+
+### Change 1: Use the full 60,000-image training set
+
+- **Where:** `scripts/train_model.py` and `FinalProject_1.ipynb` (removed the `Subset(..., range(8000))`).
+- **Why:** More data lowers variance and gives the network more examples of every class variation (sleeve length, stripes, shoe angle). This is usually the single most reliable way to raise accuracy.
+- **Viva line:** "The original used 13% of the data for speed. Training on all 60k gives the model far more intra-class variety, improving generalization."
+
+### Change 2: Two-phase training (head, then fine-tune `layer4`)
+
+- **Where:** `train_model.py`: Phase 1 and Phase 2.
+- **Phase 1 (8 epochs):** backbone frozen, train only `model.fc` with Adam, lr = 1e-3. This quickly learns a classifier on top of fixed ImageNet features.
+- **Phase 2 (4 epochs):** unfreeze `layer4` (the last residual stage) and train it with a **lower learning rate (1e-4)** while the head keeps 1e-3.
+- **Why two phases?** If you unfreeze everything immediately, a randomly initialized head sends large, noisy gradients into good pretrained weights and can destroy them. Training the head first gives it sensible weights, so fine-tuning then makes small, useful adjustments.
+- **Why only `layer4`?** Early layers learn generic edges/textures that transfer well. Late layers are task-specific, so adapting them to clothing gives the biggest gain at the lowest cost and risk of overfitting. Fine-tuning everything would also be much slower on CPU.
+- **Why a lower lr for the backbone?** Pretrained weights are already good. A small learning rate nudges them rather than overwriting them ("catastrophic forgetting").
+- **Effect observed:** head-only training plateaued at roughly 84% training accuracy; fine-tuning `layer4` pushed training accuracy to about 93% and gave **92.81% test accuracy**.
+- **Viva line:** "Head-only training was capped by frozen ImageNet features. Fine-tuning `layer4` lets the network adapt its high-level features to fashion items."
+
+### Change 3: More epochs (2 to 12 total)
+
+- **Why:** 2 epochs left the model under-trained. Loss was still dropping.
+- **Caveat to mention:** more epochs risk overfitting; augmentation and the held-out test set guard against that.
+
+### Change 4: Data augmentation (train only)
+
+- **Where:** `train_transform` in `train_model.py`: `RandomHorizontalFlip()` and `RandomRotation(10)`.
+- **Why:** Each epoch the model sees slightly different versions of the same image, acting as a regularizer and teaching mild invariance to orientation. Clothing is largely left/right symmetric, and small tilts are realistic, so these augmentations are *label-preserving*.
+- **Important:** augmentation is applied **only to the training transform**. `eval_transform` (test and catalog feature extraction) is deterministic, so evaluation and embeddings are stable and reproducible.
+- **Why not vertical flip?** A flipped shoe/trousers image is unrealistic and could change meaning or confuse the model.
+
+### Change 5: ImageNet normalization everywhere (fixes the mismatch)
+
+- **Where:** `IMAGENET_MEAN = (0.485, 0.456, 0.406)`, `IMAGENET_STD = (0.229, 0.224, 0.225)` in `train_model.py`, the notebook, and `utils/preprocessing.py`.
+- **Why it matters:**
+  1. The pretrained ResNet18 expects inputs normalized with ImageNet statistics. Feeding it differently scaled inputs degrades the pretrained features.
+  2. **Training, catalog extraction and app inference must all use the identical transform.** Otherwise a query embedding is not comparable to catalog embeddings.
+- **Viva line:** "Preprocessing parity between offline feature extraction and online inference is mandatory for embedding-based retrieval."
+
+### Change 6: L2-normalize all embeddings
+
+- **Where:** end of `train_model.py` (catalog) and `get_embedding()` in `app.py` plus `_cosine_scores()` in `utils/recommender.py` (query).
+- **Why:** Cosine similarity should depend on *direction* (the pattern of features), not *length*. Normalizing to unit length makes comparisons fair and keeps similarities in a consistent range.
+- Details in [Section 10](#10-embeddings-l2-normalization-cosine-similarity).
+
+### Change 7: Larger, aligned catalog (60,000 embeddings)
+
+- **Where:** `features/features.npy` shape `(60000, 512)`; row `i` corresponds to training image `i`.
+- **Why:** More candidates means closer neighbors exist for almost any query. Alignment (row index = dataset index) is what lets the app show the right image for each result.
+
+### Change 8: Honest, simple ranking (removed the "boost")
+
+- We briefly had an optional "Boost same category" (+0.15 to items in the predicted class). It was removed because it re-ranked results using the classifier's guess rather than pure visual similarity.
+- See [Section 13](#13-design-decisions-we-reversed-boost-sample_images).
+
+### Summary: contribution of each change
+
+| Change | Mainly improves | Mechanism |
+|--------|-----------------|-----------|
+| Full 60k data | Classification accuracy | Lower variance, more variety |
+| Two-phase + fine-tune `layer4` | Classification accuracy (biggest jump) | Adapts features to the domain safely |
+| More epochs | Classification accuracy | Less under-fitting |
+| Augmentation | Generalization | Regularization / invariance |
+| ImageNet normalization (consistent) | Recommendation correctness | Same feature space for catalog and queries |
+| L2 normalization | Recommendation quality | Direction-only similarity |
+| 60k catalog | Recommendation quality | More and closer neighbors |
+
+> Note: we did not run a formal ablation (turning each change off individually) because a full run takes about 7.5 hours on CPU. The attribution above is based on standard behavior and on the observed jump in training/test accuracy between phases. If asked, say so honestly.
+
+---
+
+## 5. System architecture
 
 ```
-Upload your image
-    → embedding compared to features.npy (60k vectors, in git)
-    → top 5 catalog indices e.g. [882, 4271, ...]
-    → app loads Fashion-MNIST TRAIN images at those indices to show you the pictures
+                         OFFLINE (done once, in train_model.py / notebook)
+ ┌────────────────────────────────────────────────────────────────────────────┐
+ │ Fashion-MNIST train (60k) ─► resize 224, gray→3ch, ImageNet normalize      │
+ │        │                                                                   │
+ │        ▼                                                                   │
+ │  ResNet18 (ImageNet weights)                                               │
+ │   Phase 1: train fc          Phase 2: train layer4 + fc                    │
+ │        │                                                                   │
+ │        ▼                                                                   │
+ │  models/fashion_model.pth                                                  │
+ │        │  remove fc → 512-d output                                         │
+ │        ▼                                                                   │
+ │  embed all 60k train images, L2-normalize                                  │
+ │        ▼                                                                   │
+ │  features/features.npy (60000×512)   features/labels.npy (60000)           │
+ └────────────────────────────────────────────────────────────────────────────┘
+
+                         ONLINE (app.py, per upload)
+ ┌────────────────────────────────────────────────────────────────────────────┐
+ │ Upload ─► same preprocessing ─► ResNet18 (no fc) ─► 512-d ─► L2-normalize  │
+ │                         │                                                  │
+ │                         └─► classifier (with fc) ─► "Detected category"    │
+ │                                                                            │
+ │ cosine_similarity(query, features.npy) ─► top-5 indices                    │
+ │ indices ─► Fashion-MNIST train[i] ─► display 5 images + class + score      │
+ └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-| Data | Count | In git? | Required for app? | Purpose |
-|------|-------|---------|-------------------|---------|
-| **Train images** | 60,000 | No — download | **Yes** | Recommendation catalog display; row `i` in `features.npy` = train image `i` |
-| **Test images** | 10,000 | No — download | No (for app UI) | Accuracy / `verify_training.py` only; not in the recommendation catalog |
-| **`features.npy`** | 60k rows | Yes | Yes | Precomputed embeddings used for similarity search |
-| **`test_upload/`** | 10 PNGs | Yes | Optional | Convenience files to drag into the uploader |
+Key point: **search uses only `features.npy`**. The raw images are loaded afterwards purely to *display* the winners. `labels.npy` is used for captions and for the hit-rate metric, not for ranking.
 
-**You do not push the 70k images to git** — they are large and downloadable. Only embeddings + model are stored in the repo.
+---
 
-## Setup
+## 6. The dataset
 
-1. Virtual environment (optional):
+**Fashion-MNIST** (Zalando): 70,000 grayscale 28x28 images, 10 balanced classes.
 
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate
-   ```
+| Index | Class | Index | Class |
+|-------|-------|-------|-------|
+| 0 | T-shirt/top | 5 | Sandal |
+| 1 | Trouser | 6 | Shirt |
+| 2 | Pullover | 7 | Sneaker |
+| 3 | Dress | 8 | Bag |
+| 4 | Coat | 9 | Ankle boot |
 
-2. Install dependencies:
+| Split | Size | Role |
+|-------|------|------|
+| Train | 60,000 | Train the model **and** form the recommendation catalog |
+| Test | 10,000 | **Only** for measuring accuracy; never trained on; not in the catalog |
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+Stored locally as IDX binary files in `data/FashionMNIST/raw/`. `torchvision.datasets.FashionMNIST` parses them; there are no individual image files. The raw dataset is **not committed to git** (downloadable via `scripts/download_fashion_mnist.py`).
 
-3. **Download Fashion-MNIST locally** (one-time, ~70k images — **not pushed to git**):
+**Why Fashion-MNIST is hard in places:** T-shirt, Shirt, Pullover and Coat look alike at 28x28. This is why "Shirt" has the lowest accuracy and lowest hit rate (see [Section 12](#12-evaluation-what-the-numbers-mean-and-do-not-mean)).
 
-   ```bash
-   python scripts/download_fashion_mnist.py
-   ```
+---
 
-   This downloads the official dataset into `data/FashionMNIST/raw/`:
-   - **60,000 train images** — needed so the app can **show** the top-5 matches
-   - **10,000 test images** — used for accuracy checks, not for recommendations
+## 7. The model: ResNet18 and transfer learning
 
-   **Alternative:** skip this step and the app will auto-download train data on first run (`download=True`). Running the script upfront is clearer and fetches both splits.
+### ResNet18
 
-   **Windows (PowerShell), from project root:**
+A convolutional network with **18 weighted layers**: an initial 7x7 convolution, four residual stages (`layer1` to `layer4`, each with 2 basic blocks), global average pooling, and a final fully connected layer. The defining feature is the **skip (residual) connection**: each block computes `output = F(x) + x`. This lets gradients flow through deep networks and avoids the vanishing gradient problem.
 
-   ```powershell
-   .\venv\Scripts\python scripts\download_fashion_mnist.py
-   ```
+Output of global average pooling: a **512-dimensional** vector. That is our embedding.
 
-   After download, you should have files like:
-   `data/FashionMNIST/raw/train-images-idx3-ubyte` and `t10k-images-idx3-ubyte`.
+### Transfer learning
 
-## Run the app
+We start from weights learned on ImageNet (1.28M natural images). Early layers detect edges, corners, textures: universal visual primitives. We reuse them rather than learning from scratch, which needs far less data and compute.
+
+### What we change
+
+- Replace `model.fc` (1000 ImageNet classes) with `nn.Linear(512, 10)`.
+- Phase 1 freezes everything except `fc`.
+- Phase 2 unfreezes `layer4`.
+
+### Embedding model vs classifier
+
+`utils/model.py` loads the **same weights** two ways:
+
+| Function | Final layer | Output | Use |
+|----------|-------------|--------|-----|
+| `load_classifier_model` | `Linear(512, 10)` | 10 logits | "Detected category" |
+| `load_embedding_model` | `Identity()` | 512-d vector | Similarity search |
+
+`strict=False` is used for the embedder because the saved `fc.*` keys have no matching layer once `fc` is replaced by `Identity`.
+
+---
+
+## 8. Preprocessing (and why train/inference must match)
+
+The same pipeline is used for evaluation, catalog extraction and app inference:
+
+```
+Resize to 224x224 → Grayscale(3 channels) → ToTensor (0..1) → Normalize(ImageNet mean, std)
+```
+
+| Step | Reason |
+|------|--------|
+| Resize 224x224 | ResNet18 was pretrained at this resolution; spatial sizes inside the network assume it |
+| Grayscale to 3 channels | Fashion-MNIST is 1-channel; the pretrained first conv expects 3 |
+| ToTensor | Scales pixels from 0-255 to 0.0-1.0 and reorders to CxHxW |
+| ImageNet Normalize | Matches the statistics the pretrained weights were trained with |
+
+Uploaded photos of any size or color are converted into the same format, so the app accepts PNG/JPG.
+
+**Golden rule:** whatever transform produced the catalog must be the transform applied to the query. Our original bug violated this.
+
+---
+
+## 9. Training procedure in detail
+
+Source of truth: [scripts/train_model.py](scripts/train_model.py) (the notebook mirrors it).
+
+### Hyperparameters
+
+| Parameter | Value | Note |
+|-----------|-------|------|
+| Optimizer | Adam | Adaptive; robust default for fine-tuning |
+| Loss | CrossEntropyLoss | Standard multi-class loss |
+| Batch size | 64 | CPU memory friendly |
+| Epochs, head | 8 | Backbone frozen |
+| Epochs, fine-tune | 4 | `layer4` + head |
+| LR, head | 1e-3 | |
+| LR, `layer4` | 1e-4 | 10x smaller to protect pretrained weights |
+| Device | CPU | About 7.5 hours total |
+
+### Flow
+
+1. Load ResNet18 with `IMAGENET1K_V1` weights, freeze all parameters.
+2. Replace `fc` with `Linear(512, 10)`.
+3. **Phase 1:** optimize only `fc.parameters()` for 8 epochs.
+4. Unfreeze `layer4`; build an optimizer with two parameter groups (different LRs).
+5. **Phase 2:** train for 4 epochs.
+6. Save `state_dict` to `models/fashion_model.pth`.
+7. Evaluate on the 10,000 test images: **92.81%**.
+8. Build a feature extractor (all layers except `fc`), run the 60,000 training images through it in `eval()` mode with no augmentation, stack results, L2-normalize, save `features.npy` and `labels.npy`.
+
+### Why `model.eval()` and `torch.no_grad()` for features/test
+
+`eval()` makes BatchNorm use running statistics (not batch statistics) and disables training-only behavior; `no_grad()` saves memory and compute. Without `eval()`, embeddings would vary with batch composition.
+
+### Why shuffle only the training loader
+
+Shuffling prevents the optimizer from seeing class-ordered batches. Test and feature loaders keep `shuffle=False` so **row order equals dataset index**, which the app relies on.
+
+---
+
+## 10. Embeddings, L2 normalization, cosine similarity
+
+### Embedding
+
+A 512-number vector produced by the network for an image. Visually similar images produce nearby vectors. It exists because the classifier was trained to separate clothing types, so the penultimate layer encodes distinguishing structure.
+
+### L2 normalization
+
+Divide a vector by its Euclidean length so its length becomes 1:
+
+```
+x_normalized = x / ||x||₂ ,   ||x||₂ = sqrt(x₁² + x₂² + ... + x₅₁₂²)
+```
+
+We verified `||f|| ≈ 1.0` for catalog rows.
+
+**Why:** the raw length of an embedding can reflect image contrast or "activation strength", not shape. Normalizing removes that nuisance factor so we compare *what the features say*, not *how loud they are*.
+
+### Cosine similarity
+
+```
+cos(a, b) = (a · b) / (||a|| ||b||)
+```
+
+Measures the angle between vectors: 1 means same direction, 0 unrelated. For unit vectors, cosine similarity equals the **dot product**, which is fast. (In the hit-rate check we literally used `features @ query`.)
+
+### Why not Euclidean distance?
+
+For L2-normalized vectors the two are monotonically related: `||a-b||² = 2 - 2·cos(a,b)`. Rankings would be identical. Cosine is the conventional, easier-to-explain choice.
+
+### Brute-force search
+
+Compare the query to all 60,000 vectors (60,000 x 512 multiply-adds). It is fast enough (well under a second) at this scale. For millions of items you would use approximate nearest neighbor indexes (FAISS, HNSW).
+
+---
+
+## 11. How a recommendation is produced (app workflow)
+
+Implemented in [app.py](app.py) and [utils/recommender.py](utils/recommender.py).
+
+1. **Startup (cached):** load classifier and embedder from `fashion_model.pth`, load `features.npy`/`labels.npy` into `ContentRecommender`, open the Fashion-MNIST train set for display.
+2. **Upload:** user selects a PNG/JPG; it is converted to RGB.
+3. **Preprocess:** `preprocess_image()` yields a `(1, 3, 224, 224)` tensor.
+4. **Two forward passes from the same tensor:**
+   - Classifier: `argmax` of logits gives "Detected category" (informational only).
+   - Embedder: 512-d vector, L2-normalized.
+5. **Score:** `cosine_similarity(query, features)` returns 60,000 scores.
+6. **Rank:** `argsort` descending, take the top 5 indices.
+7. **Display:** for each index `i`, load `FashionMNIST(train=True)[i]`, show the image, class name (`labels.npy[i]`), catalog index, and the **visual match** score.
+
+The score printed on screen is the exact score used for ranking, so the order always matches the numbers shown.
+
+### Why recommendations are not by filename
+
+The app never searches filenames. Indices are the **result** of the similarity search; images are looked up by index only to be shown.
+
+### `data/test_upload/`
+
+Ten small PNGs (one per class) for quickly trying uploads. They come from the test split, so they are not in the 60k catalog.
+
+---
+
+## 12. Evaluation: what the numbers mean and do not mean
+
+### Classification accuracy: 92.81%
+
+Measured on the **10,000 held-out test images** the model never trained on. This is a trustworthy generalization estimate. For reference, a strong ResNet trained at full scale reaches roughly 93-95% on Fashion-MNIST, so 92.81% with limited CPU training is solid.
+
+### Recommendation hit@5: 93.04%
+
+Definition: for a query, look at its top-5 neighbors; count how many share the query's class; average over queries (here 1,000 random catalog items, excluding the query itself).
+
+Per-class results (same 1,000-query sample):
+
+| Class | Hit@5 | Class | Hit@5 |
+|-------|-------|-------|-------|
+| Bag | 99.2% | Sandal | 98.7% |
+| Trouser | 99.1% | Sneaker | 97.8% |
+| Dress | 96.4% | Ankle boot | 95.7% |
+| Pullover | 90.0% | T-shirt | 89.1% |
+| Coat | 88.8% | **Shirt** | **76.3%** |
+
+**Interpretation:** distinct shapes (bags, trousers, footwear) are near-perfect. Upper-body garments confuse each other, with **Shirt** the weakest, mirroring the known difficulty of the dataset.
+
+### Important honesty point (be ready for this)
+
+The hit-rate queries come from the **training** images, which the model was trained on. That makes the number somewhat optimistic compared with unseen uploads. The cleaner statement is:
+
+- **Classification generalization = 92.81%** (true held-out test).
+- **Hit@5 = 93.04%** measures retrieval consistency within the catalog, not a strict unseen-data score.
+
+To evaluate retrieval on truly unseen data, embed the 10,000 test images and measure how often their top-5 neighbors in the 60k catalog share their class. That would be the next evaluation to add.
+
+### "Same class" is a proxy
+
+Two items can be visually similar yet differently labeled (e.g., Shirt vs T-shirt). Class agreement is a convenient automatic metric, not a perfect measure of human-perceived similarity.
+
+---
+
+## 13. Design decisions we reversed (boost, sample_images)
+
+### "Boost same category" (removed)
+
+- It added +0.15 to cosine scores for catalog items in the classifier's predicted class.
+- **Why removed:** it let the classifier override visual similarity; the displayed score no longer matched the ranking; the constant 0.15 was arbitrary; a wrong classification would boost the wrong class.
+- **Now:** ranking is pure cosine similarity. The detected category is displayed but does not influence results.
+- **If asked about alternatives:** a transparent hard filter ("search only within predicted class") or training with metric learning (contrastive/triplet loss) are principled approaches.
+
+### `sample_images/` PNG export (removed)
+
+- We had exported 60,000 PNGs so the app could show results. That bloated git and VS Code (thousands of untracked files).
+- **Now:** the app reads images straight from the Fashion-MNIST IDX files via torchvision using the catalog index. Nothing to export or commit.
+
+---
+
+## 14. Limitations and honest caveats
+
+1. **Domain-specific:** trained on 28x28 grayscale clothing icons. Real-world color photos will work poorly because they are far outside the training distribution.
+2. **Resolution:** upscaling 28x28 to 224x224 adds no detail; it only fits the network's input size.
+3. **Catalog = training set:** recommendations come from the same images the model learned from. Unseen-data retrieval quality was not formally measured (see Section 12).
+4. **No ablation study:** attribution of gains to each change is reasoned, not experimentally isolated.
+5. **Class label as relevance:** hit@5 treats "same class" as relevant, which is a proxy.
+6. **Brute-force search:** fine for 60k, not for millions.
+7. **Content-based only:** no user history, so no personalization (that would be collaborative filtering).
+8. **Single run / single seed:** accuracy could vary by a fraction of a point across runs.
+
+---
+
+## 15. Viva questions and model answers
+
+**Q1. What is the project and why is it called content-based?**
+It recommends items using the content (pixels, via learned features) of an image rather than user behavior. Similar-looking items are returned.
+
+**Q2. How did you improve accuracy from 81.25% to 92.81%?**
+Used all 60k images (was 8k), trained 12 epochs instead of 2, added two-phase training that fine-tunes `layer4`, added augmentation, and fixed preprocessing to consistent ImageNet normalization.
+
+**Q3. Why transfer learning?**
+Pretrained ImageNet layers already detect edges and textures. Reusing them needs less data/compute and converges faster than training from scratch.
+
+**Q4. Why train the head first and then fine-tune?**
+A random head produces large gradients that can damage pretrained weights. Training the head first stabilizes it; fine-tuning afterward with a small learning rate refines features safely.
+
+**Q5. Why only unfreeze `layer4`?**
+Early layers are generic; later layers are task-specific. Adapting `layer4` gives most of the benefit with lower overfitting risk and far lower CPU cost.
+
+**Q6. Why a lower learning rate (1e-4) for `layer4`?**
+To avoid catastrophic forgetting of pretrained knowledge. The new head can use a larger rate (1e-3).
+
+**Q7. What was the preprocessing bug?**
+Training/catalog used mean 0.5/std 0.5 while the app used ImageNet statistics, so query and catalog embeddings were in different spaces. Fixed by using one shared ImageNet normalization.
+
+**Q8. Why resize 28x28 to 224x224 and convert to 3 channels?**
+ResNet18 expects 224x224 RGB-like input. Grayscale is replicated across 3 channels to match the pretrained first convolution.
+
+**Q9. What is an embedding?**
+A 512-number vector from the layer before the classifier that summarizes an image's visual content; similar images have nearby vectors.
+
+**Q10. Why L2-normalize?**
+So similarity depends on direction not magnitude, giving fair comparisons. For unit vectors cosine similarity equals the dot product.
+
+**Q11. Cosine similarity vs Euclidean distance?**
+For unit vectors they produce the same ranking since `||a-b||² = 2 - 2cos`. Cosine is standard for embeddings.
+
+**Q12. Why remove the final fully connected layer for embeddings?**
+It maps features to 10 class scores and discards information. The 512-d vector before it is richer and better for similarity.
+
+**Q13. Why is augmentation applied only to training?**
+To regularize learning. Test and catalog extraction must be deterministic so metrics and embeddings are repeatable.
+
+**Q14. Why not use vertical flip?**
+Upside-down clothing is unrealistic and may harm learning; horizontal flip and small rotations preserve the label.
+
+**Q15. What is `model.eval()` and why needed?**
+It switches BatchNorm/Dropout to inference behavior so outputs are deterministic and independent of batch composition.
+
+**Q16. Why `shuffle=False` for feature extraction?**
+So row `i` of `features.npy` is training image `i`; the app depends on this alignment to display results.
+
+**Q17. How does the app display images if you do not store PNGs?**
+It loads `FashionMNIST(train=True)` and indexes it with the catalog index returned by the search.
+
+**Q18. What do `features.npy` and `labels.npy` contain?**
+`features.npy`: 60,000x512 L2-normalized embeddings (search index). `labels.npy`: 60,000 class IDs (captions and evaluation, not ranking).
+
+**Q19. Is 93.04% hit@5 the true recommendation accuracy?**
+It is class-consistency of neighbors within the catalog, measured on training items, so it is optimistic. True generalization is best represented by the 92.81% test classification accuracy; retrieval on test items is future work.
+
+**Q20. Why is Shirt the worst class?**
+It resembles T-shirt, Pullover and Coat at low resolution; confusion among these is a known Fashion-MNIST difficulty.
+
+**Q21. What would you do to improve further?**
+Fine-tune more layers or the full network, use a learning-rate schedule, stronger augmentation, metric learning (triplet/contrastive loss) for retrieval, test-time augmentation, and ANN search (FAISS) for scale.
+
+**Q22. Why did you remove the boost feature?**
+It re-ranked by the classifier's guess rather than visual similarity, made displayed scores inconsistent with ranking, and used an arbitrary constant. Pure cosine ranking is transparent and honest.
+
+**Q23. How is this different from collaborative filtering?**
+Collaborative filtering uses user-item interactions; this uses only item content, so it works for new items with no history (no cold-start for items) but is not personalized.
+
+**Q24. Why store model and features in git but not the dataset?**
+The dataset is large and downloadable; the model (about 43 MB) and features (about 117 MB, via Git LFS) are small relative to raw data and are needed for the app to run without retraining (about 7.5 hours).
+
+**Q25. What are the training and test set roles?**
+Train (60k): learn weights and form the catalog. Test (10k): unbiased accuracy measurement, never trained on.
+
+**Q26. What is the loss function?**
+Cross-entropy: penalizes low predicted probability for the true class. Combined with softmax over 10 logits.
+
+**Q27. Why Adam?**
+Per-parameter adaptive learning rates; works well with minimal tuning for fine-tuning tasks.
+
+**Q28. What does "residual connection" do?**
+Adds the block input to its output (`F(x) + x`), easing optimization of deep networks and mitigating vanishing gradients.
+
+**Q29. Could this run on a GPU?**
+Yes: change `device` to `cuda`. Training would be dramatically faster than the 7.5 hours on CPU.
+
+**Q30. How would you scale to millions of items?**
+Use approximate nearest neighbor search (FAISS/HNSW), store embeddings in a vector database, and precompute/cache.
+
+---
+
+## 16. Setup and how to run
+
+### Prerequisites
+
+- Python 3.8+ (project venv uses PyTorch CPU build)
+- In git: `models/fashion_model.pth`, `features/features.npy` (Git LFS), `features/labels.npy`, `data/test_upload/`
+- Not in git: `data/FashionMNIST/` (download locally)
+
+### Install
+
+```powershell
+python -m venv venv
+.\venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+If PyTorch is missing in the venv:
+
+```powershell
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+
+### After cloning (Git LFS)
 
 ```bash
+git lfs install
+git lfs pull
+```
+
+### Download the dataset (one time)
+
+```powershell
+.\venv\Scripts\python scripts\download_fashion_mnist.py
+```
+
+This fetches 60,000 train images (needed to **display** results) and 10,000 test images (accuracy checks) into `data/FashionMNIST/raw/`.
+
+### Run the app
+
+Always use the **venv** Python (global Python may have a broken PyTorch DLL):
+
+```powershell
 venv\Scripts\python.exe -m streamlit run app.py
 ```
 
-Upload an image (try `data/test_upload/test_sneaker.png`) to see top-5 matches from the catalog.
+Then upload, for example, `data/test_upload/test_sneaker.png`.
 
-## Retrain (optional)
+### Retrain (optional, about 7.5 hours on CPU)
 
-**Notebook:** `FinalProject_1.ipynb` — set `FORCE_RETRAIN = True` to retrain.
+```powershell
+.\venv\Scripts\python scripts\train_model.py
+```
 
-**Script:** `python scripts/train_model.py`
+Or open `FinalProject_1.ipynb` and set `FORCE_RETRAIN = True`.
 
-**Verify:** `python scripts/verify_training.py`
+### Verify artifacts
 
-## Project layout
+```powershell
+.\venv\Scripts\python scripts\verify_training.py
+```
+
+Runs 10 checks: files exist, features are `(60000, 512)` and L2-normalized, labels are `(60000,)` with values 0-9, the model loads with all keys matched, test accuracy is at least 90% (currently **92.81%**), and the raw train data is present. Last run: **10/10 passed**.
+
+---
+
+## 17. Repository layout and git/LFS notes
 
 | Path | Purpose |
 |------|---------|
-| `FinalProject_1.ipynb` | Train, evaluate, visualize |
-| `app.py` | Streamlit demo |
-| `utils/` | Model loading, preprocessing, recommender |
-| `models/fashion_model.pth` | Trained weights (in repo) |
-| `features/*.npy` | Catalog embeddings + labels (in repo) |
-| `data/FashionMNIST/` | Downloaded dataset (local only) |
-| `data/test_upload/` | Demo upload images (in repo) |
-| `scripts/download_fashion_mnist.py` | Download 70k images |
-| `scripts/train_model.py` | Full training pipeline |
-| `scripts/verify_training.py` | Sanity-check artifacts |
+| `app.py` | Streamlit UI |
+| `FinalProject_1.ipynb` | Train, evaluate, visualize (notebook version) |
+| `utils/model.py` | Load classifier / embedding model |
+| `utils/preprocessing.py` | Inference preprocessing (must match training) |
+| `utils/recommender.py` | `ContentRecommender` (cosine similarity, top-k) |
+| `scripts/train_model.py` | Full training + feature extraction |
+| `scripts/verify_training.py` | Artifact sanity checks |
+| `scripts/download_fashion_mnist.py` | Download 70k images locally |
+| `models/fashion_model.pth` | Trained weights (about 43 MB) |
+| `features/features.npy` | 60,000x512 embeddings (about 117 MB, **Git LFS**) |
+| `features/labels.npy` | 60,000 class IDs |
+| `data/test_upload/` | 10 demo images |
+| `data/FashionMNIST/` | Local dataset, git-ignored |
+| `Image Recommendation Guide.md` | Beginner learning guide |
+
+**Why Git LFS:** GitHub rejects files over 100 MB; `features.npy` is about 117 MB, so it is tracked with LFS (`.gitattributes`).
+
+---
+
+## 18. Glossary
+
+| Term | Meaning |
+|------|---------|
+| Transfer learning | Reusing a model pretrained on a large dataset for a new task |
+| Fine-tuning | Continuing training of some pretrained layers on new data |
+| Frozen layer | Layer whose weights are not updated (`requires_grad=False`) |
+| Embedding | Fixed-length vector summarizing an item's content |
+| L2 norm | Euclidean length of a vector |
+| Cosine similarity | Cosine of the angle between two vectors |
+| Residual connection | Skip connection adding block input to output |
+| BatchNorm | Normalizes activations per batch; behaves differently in train vs eval |
+| Augmentation | Random label-preserving transformations to expand training variety |
+| Hit@5 | Average fraction of top-5 results sharing the query's class |
+| Content-based | Recommends using item content, not user behavior |
+| Catalog | The set of items that can be recommended (60k train images) |
+| LFS | Git Large File Storage for files exceeding normal limits |
