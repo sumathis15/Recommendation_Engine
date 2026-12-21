@@ -82,7 +82,7 @@ Upload your image
 ## Run the app
 
 ```bash
-streamlit run app.py
+venv\Scripts\python.exe -m streamlit run app.py
 ```
 
 Upload an image (try `data/test_upload/test_sneaker.png`) to see top-5 matches from the catalog.
