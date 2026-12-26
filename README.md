@@ -222,6 +222,52 @@ A convolutional network with **18 weighted layers**: an initial 7x7 convolution,
 
 Output of global average pooling: a **512-dimensional** vector. That is our embedding.
 
+### 7.1 Layers in detail: why there are 4 layers inside each "layer"
+
+The naming is confusing: `layer1` is not one layer. It is a **group (stage)** of layers. Each group has **2 blocks**, and each block has **2 convolutions**, so 2 x 2 = 4.
+
+```
+layer1
+ ├── Block 1:  conv → conv   (+ shortcut)
+ └── Block 2:  conv → conv   (+ shortcut)
+```
+
+**Analogy:** a building with 4 floors (`layer1` to `layer4`), 2 rooms on each floor (blocks), and 2 workers in each room (convolutions).
+
+**How the 18 layers add up:**
+
+| Part | Layers | Count |
+|------|--------|-------|
+| `conv1` | 1 convolution | 1 |
+| `layer1` | 2 blocks x 2 convolutions | 4 |
+| `layer2` | 2 blocks x 2 convolutions | 4 |
+| `layer3` | 2 blocks x 2 convolutions | 4 |
+| `layer4` | 2 blocks x 2 convolutions | 4 |
+| `fc` | 1 fully connected layer | 1 |
+| **Total** | | **18** |
+
+Pooling and ReLU have no weights. By convention, batch normalization and the 3 small 1x1 shortcut convolutions are not counted either.
+
+**Why this design:**
+
+- **What a convolution does:** slides small 3x3 filters over the image to look for patterns such as edges.
+- **Why 2 convolutions per block:** the first finds patterns and the second combines them. The shortcut then adds the block's input back (`output = F(x) + x`), so the block only has to learn what to improve.
+- **Why 2 blocks per group:** a design choice that keeps ResNet18 small and fast. ResNet34 uses 3, 4, 6 and 3 blocks in its four groups.
+- **Why 4 groups:** each group works at a different level of detail. From `layer2` onward, each group halves the image size and doubles the channels.
+
+| Stage | Output size | Channels | Roughly learns |
+|-------|-------------|----------|----------------|
+| `conv1` + pooling | 56x56 | 64 | Simple edges |
+| `layer1` | 56x56 | 64 | Edges, lines |
+| `layer2` | 28x28 | 128 | Textures, corners |
+| `layer3` | 14x14 | 256 | Parts, such as a sleeve or sole |
+| `layer4` | 7x7 | 512 | Whole shapes, such as a shoe or dress |
+| Average pooling | 1x1 | **512** | The final 512-number embedding |
+
+The "Roughly learns" column is a general guide, not something we measured.
+
+**Viva line:** "ResNet18 has four stages, each with two residual blocks, and each block has two 3x3 convolutions, so there are four convolutions per stage. Across the stages, the spatial size shrinks and the channels grow from 64 to 512, so the network moves from simple edges to complex shapes."
+
 ### Transfer learning
 
 We start from weights learned on ImageNet (1.28M natural images). Early layers detect edges, corners, textures: universal visual primitives. We reuse them rather than learning from scratch, which needs far less data and compute.
