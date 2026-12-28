@@ -28,6 +28,7 @@ Content-based image recommendation on **Fashion-MNIST** using a **ResNet18** (tr
 18. [Glossary](#18-glossary)
 19. [Simple guide: run the app and give a demo](#19-simple-guide-run-the-app-and-give-a-demo)
 20. [Complete viva flow script](#20-complete-viva-flow-script)
+21. [Detailed explanation script (when no questions are asked)](#21-detailed-explanation-script-when-no-questions-are-asked)
 
 ---
 
@@ -837,3 +838,145 @@ Read this once just before you enter.
 - Classifier: shown as "Detected category". It does not rank the results.
 - Weakest class: Shirt, because it looks like T-shirt, pullover and coat.
 - Honest limit: hit@5 of 93.04% was measured on training images, so it is optimistic.
+
+---
+
+## 21. Detailed explanation script (when no questions are asked)
+
+Use this when the examiner says "explain your project in detail" and does not ask questions. Speak the lines in order. Pause briefly at each heading, but do not wait for a question. If they interrupt, answer, then continue from the next heading.
+
+**Time:** about 12 to 15 minutes. Section 20 is the shorter, question-friendly version. This section is the full spoken explanation.
+
+### 1. What the project is
+
+> "This project is a content-based image recommendation system for clothing. A user uploads one image, and the system returns the five most visually similar clothing images from a catalog of 60,000 images.
+>
+> Content-based means the recommendation uses only the content of the image, that is, its pixels and the visual features learned from those pixels. It does not use purchase history, ratings, or other users. Because of that, a brand-new image can be recommended immediately. The trade-off is that the system is not personalized.
+>
+> The catalog is the Fashion-MNIST training set. The model is a ResNet18 that started from ImageNet weights. Similarity is measured with cosine similarity on 512-dimensional embeddings. On the held-out test set, classification accuracy is 92.81 percent."
+
+### 2. What problem it solves, and what it does not solve
+
+> "The practical problem is: given a picture of an item, find other items that look like it. A normal classifier only answers 'what type is this?' A recommender must answer 'which stored items look most like this one?'
+>
+> Those are different jobs. Two sneakers can both be classified as sneaker and still look quite different. So the system does not recommend by class name, and it does not recommend by filename. It compares the visual fingerprints of the images.
+>
+> It also does not search the raw image files during ranking. The fingerprints are computed in advance and stored in features.npy. The images are loaded only after the five winners are known, so they can be displayed."
+
+### 3. The dataset
+
+> "Fashion-MNIST contains 70,000 grayscale images of clothing, each 28 by 28 pixels. There are 10 balanced classes: T-shirt, trouser, pullover, dress, coat, sandal, shirt, sneaker, bag, and ankle boot.
+>
+> The data is split into 60,000 training images and 10,000 test images. I use the training images for two things: to train the model, and to form the recommendation catalog. I use the test images only to measure accuracy. The model never trains on the test images, and the test images are not in the catalog.
+>
+> The images are stored locally as binary IDX files, not as thousands of separate PNGs. The app reads them through the Fashion-MNIST loader in torchvision. The raw dataset is not committed to git, because it is large and can be downloaded. What is committed is the trained model and the precomputed embeddings.
+>
+> One difficulty of this dataset is that several classes look alike at low resolution. Shirt, T-shirt, pullover, and coat are the usual confusions. That matters later when I explain the results."
+
+### 4. Why ResNet18 and transfer learning
+
+> "ResNet18 is a convolutional neural network with 18 weighted layers. Those 18 are one initial convolution, 16 convolutions arranged as four stages, and one fully connected layer. Pooling and ReLU are not counted, because they have no learnable weights.
+>
+> The word layer1, layer2, layer3, or layer4 does not mean a single layer. Each of those is a stage. Each stage contains 2 residual blocks, and each block contains 2 convolutions. So each stage contains 4 convolutions.
+>
+> A residual block computes its result and then adds the original input back: output equals F of x, plus x. That skip connection helps the network train, because each block only has to learn what to change, and the original information is not lost.
+>
+> Across the four stages, the image becomes smaller and the number of feature channels grows, from 64 up to 512. Early stages respond to simple edges. Later stages respond to larger shapes. After the last stage, average pooling produces one 512-number vector. That vector is the embedding used for recommendation.
+>
+> I did not train this network from random weights. I started from weights learned on ImageNet, which has more than a million ordinary photos. Early layers already know useful patterns such as edges and textures. Reusing them is transfer learning. It needs less data and less computation than learning everything from scratch."
+
+### 5. What I changed on the model, and how it was trained
+
+> "The original ResNet18 ends with a layer for 1,000 ImageNet classes. I replaced that with a new layer for our 10 clothing classes. That new layer starts with random weights, so it has to be trained.
+>
+> Training was done in two phases.
+>
+> In phase 1, I froze the whole pretrained backbone and trained only the new classifier head, for 8 epochs. The head has to learn first. If the backbone were unfrozen immediately, the large errors from the random head could damage the useful pretrained weights.
+>
+> In phase 2, I unfroze layer4, the last stage, and trained it together with the head for 4 more epochs. layer4 used a smaller learning rate, 0.0001, while the head used 0.001. The smaller rate adjusts the pretrained knowledge instead of overwriting it. I unfroze only layer4 because early stages are generic, while the last stage is the most specific to the task, and training fewer layers is also practical on a CPU.
+>
+> The optimizer was Adam and the loss was cross-entropy. The batch size was 64. During training only, I used a random horizontal flip and a rotation of up to 10 degrees. Those changes keep the clothing label the same, and they help the model generalize. Test images and catalog embeddings did not use random augmentation, so the measurements stay repeatable.
+>
+> This training run took about 7.5 hours on CPU. The trained weights were saved in fashion_model.pth. For the viva I use that saved model. I do not retrain during the demonstration."
+
+### 6. Preprocessing, including ImageNet normalization
+
+> "Every image, whether it is used for training evaluation, for building the catalog, or for an upload in the app, goes through the same preparation.
+>
+> First it is resized to 224 by 224, because that is the input size ResNet18 was pretrained on. Then the grayscale image is copied into 3 channels, because the pretrained first layer expects 3 channels. Then the pixel values are scaled from 0 to 255 down to 0 to 1.
+>
+> After that, ImageNet normalization is applied. For each channel, the value becomes pixel minus the ImageNet mean, divided by the ImageNet standard deviation. The means are about 0.485, 0.456, and 0.406. The standard deviations are about 0.229, 0.224, and 0.225. This does not change what the picture shows. It puts the numbers on the scale the pretrained model was trained with.
+>
+> This step is essential for another reason. The catalog embeddings and the uploaded image must be produced with the same preparation. If the query is normalized differently from the catalog, the similarity comparison is not fair, even if the classifier itself is accurate. In this project, training, catalog creation, and the app all use the same ImageNet values.
+>
+> Resizing a 28 by 28 image up to 224 by 224 does not add new detail. It only matches the input size the network expects. I should be clear about that if asked."
+
+### 7. From classifier to recommender
+
+> "The trained network can be used in two ways, and both ways load the same saved weights.
+>
+> With the final layer kept, the network outputs 10 scores. The highest score is the predicted class. In the app, this is shown as Detected category. That label is only displayed. It does not choose the five recommendations.
+>
+> With the final layer removed, the network outputs the 512-number embedding. This is the representation used for similarity. I remove the final layer because the 10 class scores throw away detail. Two different-looking sneakers can both receive a high sneaker score, while the 512 numbers still describe shape and pattern.
+>
+> After training, I passed all 60,000 training images through the network in evaluation mode, without the final layer. Evaluation mode matters because batch normalization behaves differently during training and inference. The feature loader is not shuffled, so row i of the saved features belongs to training image i. The app depends on that alignment when it displays a result.
+>
+> The saved files are features.npy, which is 60,000 rows by 512 columns, and labels.npy, which stores the class of each of those 60,000 images. labels.npy is used for the caption under each result and for the hit-rate check. It is not used to rank the recommendations."
+
+### 8. L2 normalization and cosine similarity
+
+> "Each embedding is L2-normalized. That means the vector is divided by its own length, so its length becomes 1. I do this for the catalog and for the uploaded image.
+>
+> The reason is that the raw length of an embedding can reflect things such as contrast or activation strength, not just the shape of the clothing. After normalization, comparison depends on direction, which represents the pattern of features.
+>
+> Cosine similarity measures the angle between two vectors. A value near 1 means the embeddings point in almost the same direction. A value near 0 means they are unrelated. For vectors that already have length 1, cosine similarity is simply the dot product.
+>
+> Euclidean distance would give the same ranking for normalized vectors, because the two measures are mathematically linked. I used cosine similarity because it is the usual choice for this kind of embedding search, and it is easier to explain.
+>
+> The search itself is brute force. The query is compared with all 60,000 catalog embeddings, and the 5 highest scores are kept. At 60,000 items this is fast enough. For millions of items, an approximate nearest-neighbor index would be needed."
+
+### 9. What happens when someone uploads an image
+
+> "When an image is uploaded, the app converts it to RGB and runs the same preprocessing used for the catalog. The resulting tensor is sent through the network twice.
+>
+> The classifier produces the detected category, which is printed under the uploaded image. The embedding model produces 512 numbers, which are then L2-normalized. Those 512 numbers are compared with every row of features.npy. The five highest cosine scores become the recommendations.
+>
+> For each winning index, the app loads Fashion-MNIST training image number i, and shows the image, the class name from labels.npy, the catalog index, and the visual match score. The score printed on the screen is the same score used to rank that result, so the order and the numbers agree.
+>
+> If the classifier guesses the wrong category, the five recommendations do not automatically become wrong for that reason. Ranking uses the embedding, not the printed category. The printed category can still be wrong, and I would say so if the screen shows an incorrect label."
+
+### 10. How I measured the result
+
+> "There are two different measurements, and they should not be mixed up.
+>
+> Classification accuracy is 92.81 percent on the 10,000 test images. Those images were not used for training, so this is the clean estimate of how well the model recognizes unseen images.
+>
+> For recommendation quality, I measured hit at 5. For a query, I look at its five nearest catalog neighbors and count how many share the query's class. Averaged over 1,000 sampled queries, the result was 93.04 percent. Bag, trouser, sandal, and sneaker were close to 99 percent. Shirt was the weakest, at about 76 percent, which matches the known confusion between shirt, T-shirt, pullover, and coat.
+>
+> Hit at 5 is only a proxy. Two images can look similar and still have different labels, or share a label and still look different. Also, those 1,000 queries came from training images, so the hit rate is somewhat optimistic. It measures consistency inside the catalog. It is not a strict test of recommendation quality on unseen images. If I extended the evaluation, I would embed the 10,000 test images and check whether their nearest neighbors in the 60,000-image catalog share the correct class."
+
+### 11. Limitations I would state without being asked
+
+> "The model was trained on small grayscale clothing icons, so ordinary color photographs are outside what it learned well. The catalog is the same set of images used for training. Search is brute force. The system is not personalized. And I would not claim that every visually similar pair is treated as correct by the class-based metric."
+
+### 12. What I would do next
+
+> "The next improvements would be to fine-tune more layers, use a learning-rate schedule, and train the embeddings directly for similarity, for example with triplet loss, instead of using classification only as an indirect way to learn features. I would also evaluate retrieval on the test images, and use an approximate search index if the catalog became much larger."
+
+### 13. Closing, then stop
+
+> "To summarize the whole system: a pretrained ResNet18 is trained to classify clothing, first by training the new head and then by fine-tuning layer4. The final classification layer is removed, and every training image becomes a 512-number, L2-normalized embedding. An uploaded image is processed the same way and compared with all 60,000 embeddings by cosine similarity. The app displays the five closest training images, and the score on each image is the score that ranked it. Test accuracy is 92.81 percent. That is the complete flow."
+
+Then stop speaking. Do not add new topics unless the examiner asks.
+
+### If they stay silent after the closing
+
+Wait. Do not start repeating the explanation. A short follow-up is enough only if the silence continues:
+
+> "I can demonstrate the app with a sample sneaker or bag image, or I can go deeper into training, embeddings, or the evaluation, whichever you prefer."
+
+### Timing if the examiner asks you to keep it shorter
+
+If they say "briefly", do not use this section. Use only these five sentences:
+
+> "The system recommends the five most visually similar clothing images from 60,000 Fashion-MNIST training images. A pretrained ResNet18 is trained in two phases, then the final layer is removed so each image becomes a 512-number embedding. The upload is compared with the catalog by cosine similarity. The printed category is only for display and does not rank the results. Test accuracy is 92.81 percent."
