@@ -26,6 +26,8 @@ Content-based image recommendation on **Fashion-MNIST** using a **ResNet18** (tr
 16. [Setup and how to run](#16-setup-and-how-to-run)
 17. [Repository layout and git/LFS notes](#17-repository-layout-and-gitlfs-notes)
 18. [Glossary](#18-glossary)
+19. [Simple guide: run the app and give a demo](#19-simple-guide-run-the-app-and-give-a-demo)
+20. [Complete viva flow script](#20-complete-viva-flow-script)
 
 ---
 
@@ -677,3 +679,161 @@ Runs 10 checks: files exist, features are `(60000, 512)` and L2-normalized, labe
 | Content-based | Recommends using item content, not user behavior |
 | Catalog | The set of items that can be recommended (60k train images) |
 | LFS | Git Large File Storage for files exceeding normal limits |
+
+---
+
+## 19. Simple guide: run the app and give a demo
+
+Use this the day of the viva. First-time setup (venv, packages, Git LFS) is in [Section 16](#16-setup-and-how-to-run). Do that the evening before, not in the viva room.
+
+### Before you leave home
+
+1. Open PowerShell and go to the project:
+
+   ```powershell
+   cd C:\Recommendation_Engine
+   ```
+
+2. Check the model and the catalog are present:
+
+   ```powershell
+   Test-Path models\fashion_model.pth
+   Test-Path features\features.npy
+   Test-Path data\FashionMNIST\raw\train-images-idx3-ubyte
+   ```
+
+   All three should print `True`. If the last one is `False`, download the dataset once:
+
+   ```powershell
+   .\venv\Scripts\python.exe scripts\download_fashion_mnist.py
+   ```
+
+3. Start the app with the **venv** Python:
+
+   ```powershell
+   .\venv\Scripts\python.exe -m streamlit run app.py
+   ```
+
+4. Open the Local URL shown in the terminal (usually `http://localhost:8501`).
+
+5. Upload `data\test_upload\test_sneaker.png`. You should see 5 images and a **visual match** score on each. Close the app with `Ctrl+C` when you are done checking.
+
+### What to say while the app is running (about 3 minutes)
+
+1. **Upload** `test_sneaker.png`. Say: "The app turns my image into a 512-number fingerprint, the same way the catalog was built."
+2. **Point at "Detected category".** Say: "That is the classifier's guess. It is only shown on screen. It does not decide the recommendations."
+3. **Point at the 5 images.** Say: "These are the 5 closest fingerprints out of 60,000 training images, using cosine similarity. The score is the same number used to rank them."
+4. **Point at a caption**, for example `Sneaker · catalog #... · visual match 0.891`. Say: "The class name and catalog number are only for display. Search itself uses the embeddings in `features.npy`, not filenames."
+5. **Upload a second image**, such as `test_bag.png` or `test_shirt.png`. A bag should look very consistent. A shirt may mix T-shirt, pullover or coat, because those classes look alike at 28x28. Say so if it happens: that is a known limitation, not a crash.
+
+### If something fails during the demo
+
+| What you see | What to do |
+|--------------|------------|
+| `DLL load failed while importing _C` | The global Python was used. Stop the app and run the venv command above. |
+| Missing model or features | The repo was cloned without Git LFS. Run `git lfs pull`. |
+| Results cannot show images | The Fashion-MNIST train files are missing. Run `scripts\download_fashion_mnist.py`. |
+| Browser did not open | Copy the Local URL from the terminal into the browser. |
+
+### What not to do in the viva
+
+- Do not retrain. Training takes about 7.5 hours on CPU. The trained files are already in the repo.
+- Do not claim the classifier chooses the 5 recommendations. It only displays the category.
+
+---
+
+## 20. Complete viva flow script
+
+Practice this out loud. The lines in quotes are what you say. The rest is what you do. If the examiner interrupts, answer from [Section 15](#15-viva-questions-and-model-answers), then return to the next step.
+
+**Total time to prepare for:** about 10 to 15 minutes, plus questions.
+
+### Step 1. Opening (30 seconds)
+
+> "This is a content-based fashion image recommender. You upload a clothing image, and the system returns the 5 most visually similar items from 60,000 Fashion-MNIST training images. It uses a ResNet18 trained with transfer learning, 512-dimensional embeddings, and cosine similarity. Test accuracy is 92.81%."
+
+### Step 2. The problem and the idea (1 minute)
+
+> "The system has two jobs. First, it learns to classify clothing into 10 types, so its internal features capture shape and texture. Second, it throws away the final classification layer and uses those features as a visual fingerprint. Recommendations are a similarity search over fingerprints, not a search by filename or by the predicted class."
+
+Point at the architecture in [Section 5](#5-system-architecture) if you have the README open.
+
+### Step 3. Why the first version was weak (1 minute)
+
+> "The first version reached 81.25% test accuracy and weak recommendations, about 1 of 5 matching. There were four problems. It trained on only 8,000 of 60,000 images. It trained for only 2 epochs with the whole backbone frozen. The catalog also had only 8,000 items. And the notebook normalized images with mean 0.5 and std 0.5, while the app used ImageNet statistics, so the uploaded image and the catalog were not in the same numerical space."
+
+### Step 4. What we changed, and why (2 to 3 minutes)
+
+Say these in order. If time is short, cover changes 1, 2 and 4 in detail and name the rest.
+
+1. > "We trained on all 60,000 images instead of 8,000, so the model saw much more variety inside each class."
+2. > "Training is in two phases. First the backbone is frozen and only the new classifier head is trained, for 8 epochs. Then `layer4` is unfrozen and trained with the head for 4 epochs. The head starts with random weights, so training it first stops large early errors from damaging the pretrained features. `layer4` learns at one tenth of the head's learning rate, 0.0001 versus 0.001, so we adjust its knowledge instead of overwriting it."
+3. > "We used 12 epochs in total instead of 2, because the model was under-trained."
+4. > "We added horizontal flip and a small rotation, but only during training. Test images and catalog embeddings use a fixed transform, so the results stay repeatable."
+5. > "Training, catalog creation and the app now all use the same ImageNet normalization. The pretrained model expects that scale, and the query must be preprocessed exactly like the catalog."
+6. > "Every embedding is L2-normalized, so cosine similarity depends on direction, not on vector length."
+7. > "The catalog grew from 8,000 to 60,000 images, so a closer match is more likely to exist."
+8. > "We removed an optional same-category boost. It added 0.15 to items in the predicted class, which could override visual similarity. Ranking is now pure cosine similarity. The detected category is still shown, but it does not affect the 5 results."
+
+If asked "which change helped most?":
+
+> "We did not run a formal ablation, because a full CPU training run takes about 7.5 hours. The clearest observed jump was after fine-tuning `layer4`: head-only training was around 84% on the training set, and fine-tuning took it to about 93%, with 92.81% on the test set. The preprocessing fix matters separately, because a mismatched query cannot be compared fairly with the catalog even if the classifier is accurate."
+
+### Step 5. Walk through one recommendation (2 minutes)
+
+Open the running app, or describe it if the demo cannot run.
+
+> "I upload an image. It is resized to 224 by 224, converted to 3 channels, and normalized with ImageNet statistics. The classifier prints a detected category, which is only for display. The embedding model, which has no final fully connected layer, produces 512 numbers. Those are L2-normalized and compared with all 60,000 catalog embeddings using cosine similarity. The 5 highest scores are returned. The app then loads Fashion-MNIST training image number `i` to display catalog row `i`. The visual match score on screen is the same score used for ranking."
+
+Optional extra, if asked how ResNet18 is built:
+
+> "ResNet18 has 18 weighted layers: one initial convolution, 16 convolutions in four stages, and one fully connected layer. Each stage is not a single layer. It contains 2 blocks, and each block contains 2 convolutions. Early stages see edges. Later stages see larger shapes. The 512 numbers come from `layer4`, after average pooling."
+
+### Step 6. Results, said honestly (1 minute)
+
+> "On the 10,000 held-out test images, classification accuracy is 92.81%. That is the clean generalization number, because the model never trained on those images.
+>
+> For recommendations, I also measured hit@5: 93.04% of the top 5 results share the query's class, on 1,000 sampled catalog queries. Bag, trouser, sandal and sneaker are near 99%. Shirt is the weakest, about 76%, because shirt, T-shirt, pullover and coat look similar at this resolution.
+>
+> Hit@5 is a proxy, and the queries were training images, so it is somewhat optimistic. It measures consistency inside the catalog. It is not a strict unseen-image retrieval score."
+
+### Step 7. Limitations (30 seconds)
+
+> "The model is trained on small grayscale icons, so real color photos are outside what it learned. Resizing 28 by 28 to 224 by 224 adds no new detail. The catalog is the training set. Search is brute force, which is fine for 60,000 items but not for millions. And the system is not personalized, because it does not use user history."
+
+### Step 8. Future work, only if asked (30 seconds)
+
+> "I would fine-tune more layers, add a learning-rate schedule, try metric learning such as triplet loss so the embeddings are trained directly for similarity, measure retrieval on the test images, and use an approximate nearest neighbor index such as FAISS if the catalog became much larger."
+
+### Step 9. Closing (20 seconds)
+
+> "To summarize: we fixed the preprocessing mismatch, trained on the full dataset with two-phase fine-tuning, and made recommendations a pure similarity search over 60,000 normalized embeddings. The app shows the 5 closest training images, and the score on each one is the score that ranked it."
+
+### After the demo: likely questions
+
+These are the questions most likely to follow this flow. Full answers are in [Section 15](#15-viva-questions-and-model-answers).
+
+| If they ask | Start with |
+|-------------|------------|
+| Why ResNet18, not training from scratch? | Transfer learning reuses edge and texture features learned on ImageNet. |
+| Why not freeze the whole backbone? | Head-only training was capped around 84% training accuracy. Fine-tuning `layer4` adapted the high-level features. |
+| Why unfreeze only `layer4`? | Early layers are generic. The last stage is the most task-specific, and it is cheaper to train on CPU. |
+| Why ImageNet normalization? | The pretrained weights expect that input scale, and train, catalog and app must match. |
+| Why remove `fc` for embeddings? | The 10 class scores throw away detail. The 512 numbers before `fc` are richer for similarity. |
+| Does a wrong category change the results? | No. The classifier is display only. Ranking uses the embedding. |
+| Why is hit@5 not the same as accuracy? | Accuracy is on held-out test images. Hit@5 checks whether neighbors share a class, and our sample used training images. |
+| Why not collaborative filtering? | We have no user history. Content-based search works from the image itself. |
+| Why is `features.npy` in Git LFS? | It is about 117 MB, and GitHub rejects normal files over 100 MB. |
+
+### One-page memory card
+
+Read this once just before you enter.
+
+- Task: upload an image, return 5 visually similar catalog items.
+- Model: pretrained ResNet18, head for 8 epochs, then `layer4` + head for 4 epochs.
+- Accuracy: 81.25% before, 92.81% after.
+- Catalog: 60,000 embeddings, each 512 numbers, L2-normalized.
+- Search: cosine similarity. The on-screen score is the ranking score.
+- Classifier: shown as "Detected category". It does not rank the results.
+- Weakest class: Shirt, because it looks like T-shirt, pullover and coat.
+- Honest limit: hit@5 of 93.04% was measured on training images, so it is optimistic.
